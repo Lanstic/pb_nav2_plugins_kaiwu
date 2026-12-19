@@ -30,11 +30,23 @@ void BackUpFreeSpace::onConfigure()
   nav2_util::declare_parameter_if_not_declared(
     node, "service_name", rclcpp::ParameterValue("local_costmap/get_costmap"));
   nav2_util::declare_parameter_if_not_declared(node, "visualize", rclcpp::ParameterValue(false));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "escape_free_threshold", rclcpp::ParameterValue(10.0));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "escape_cost_weight", rclcpp::ParameterValue(2.0));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "escape_lookahead", rclcpp::ParameterValue(0.15));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "escape_goal_tolerance", rclcpp::ParameterValue(0.05));
 
   node->get_parameter("global_frame", global_frame_);
   node->get_parameter("max_radius", max_radius_);
   node->get_parameter("service_name", service_name_);
   node->get_parameter("visualize", visualize_);
+  node->get_parameter("escape_free_threshold", escape_free_threshold_);
+  node->get_parameter("escape_cost_weight", escape_cost_weight_);
+  node->get_parameter("escape_lookahead", escape_lookahead_);
+  node->get_parameter("escape_goal_tolerance", escape_goal_tolerance_);
 
   costmap_client_ = node->create_client<nav2_msgs::srv::GetCostmap>(service_name_);
 
@@ -84,16 +96,42 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   pose.y = initial_pose_.pose.position.y;
   pose.theta = tf2::getYaw(initial_pose_.pose.orientation);
 
-  // Find the best direction to back up
+  command_x_ = command->target.x;
+  command_time_allowance_ = command->time_allowance;
+  end_time_ = clock_->now() + command_time_allowance_;
+  escape_speed_ = std::fabs(command->speed);
+  escape_mode_ = false;
+  escape_path_.clear();
+  escape_index_ = 0;
+
+  const double current_cost = static_cast<double>(costmapCellCost(costmap, pose.x, pose.y));
+  if (current_cost > escape_free_threshold_) {
+    escape_costmap_ = costmap;
+    if (computeInflationEscapePath(costmap, initial_pose_, escape_path_)) {
+      escape_mode_ = true;
+      double path_length = 0.0;
+      for (size_t i = 1; i < escape_path_.size(); ++i) {
+        path_length += std::hypot(
+          escape_path_[i].x - escape_path_[i - 1].x,
+          escape_path_[i].y - escape_path_[i - 1].y);
+      }
+      RCLCPP_WARN(
+        logger_,
+        "Robot in inflation zone (cost %.0f): escaping along shortest path %.2f m "
+        "(%zu points) before resuming goal", current_cost, path_length, escape_path_.size());
+      return nav2_behaviors::Status::SUCCEEDED;
+    }
+    RCLCPP_WARN(
+      logger_, "Robot in inflation zone (cost %.0f) but no free cell found within %.2f m",
+      current_cost, max_radius_);
+  }
+
+  // Not trapped in inflation: find the best direction to back up.
   float best_angle = findBestDirection(costmap, pose, -M_PI, M_PI, max_radius_, M_PI / 32.0);
 
   // Calculate move command
   twist_x_ = std::cos(best_angle) * command->speed;
   twist_y_ = std::sin(best_angle) * command->speed;
-  command_x_ = command->target.x;
-  command_time_allowance_ = command->time_allowance;
-
-  end_time_ = clock_->now() + command_time_allowance_;
 
   if (!nav2_util::getCurrentPose(
         initial_pose_, *tf_, global_frame_, robot_base_frame_, transform_tolerance_)) {
@@ -132,6 +170,99 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
   feedback_->distance_traveled = distance;
   action_server_->publish_feedback(feedback_);
 
+  if (escape_mode_) {
+    const double cur_x = current_pose.pose.position.x;
+    const double cur_y = current_pose.pose.position.y;
+    const int current_cost = costmapCellCost(escape_costmap_, cur_x, cur_y);
+    const auto & emeta = escape_costmap_.metadata;
+    const int ecx = static_cast<int>(std::floor((cur_x - emeta.origin.position.x) /
+      emeta.resolution));
+    const int ecy = static_cast<int>(std::floor((cur_y - emeta.origin.position.y) /
+      emeta.resolution));
+    bool robust_free = current_cost <= escape_free_threshold_;
+    for (int j = -1; j <= 1 && robust_free; ++j) {
+      for (int i = -1; i <= 1; ++i) {
+        const int c = costmapCellCost(
+          escape_costmap_,
+          emeta.origin.position.x + (ecx + i + 0.5) * emeta.resolution,
+          emeta.origin.position.y + (ecy + j + 0.5) * emeta.resolution);
+        if (c > escape_free_threshold_) {
+          robust_free = false;
+          break;
+        }
+      }
+    }
+    if (robust_free || current_cost <= escape_free_threshold_) {
+      stopRobot();
+      RCLCPP_WARN(
+        logger_, "Escaped inflation zone at (%.2f, %.2f), cost=%d; resuming goal",
+        cur_x, cur_y, current_cost);
+      return nav2_behaviors::Status::SUCCEEDED;
+    }
+    if (escape_path_.empty()) {
+      stopRobot();
+      return nav2_behaviors::Status::FAILED;
+    }
+    while (escape_index_ < escape_path_.size() &&
+      std::hypot(
+        escape_path_[escape_index_].x - cur_x,
+        escape_path_[escape_index_].y - cur_y) <= escape_goal_tolerance_)
+    {
+      ++escape_index_;
+    }
+    if (escape_index_ >= escape_path_.size()) {
+      stopRobot();
+      RCLCPP_WARN(logger_, "Reached end of inflation escape path, cost=%d", current_cost);
+      return nav2_behaviors::Status::FAILED;
+    }
+    size_t target_idx = escape_path_.size() - 1;
+    for (size_t j = escape_index_; j < escape_path_.size(); ++j) {
+      if (std::hypot(
+          escape_path_[j].x - cur_x,
+          escape_path_[j].y - cur_y) >= escape_lookahead_)
+      {
+        target_idx = j;
+        break;
+      }
+    }
+    const double target_x = escape_path_[target_idx].x;
+    const double target_y = escape_path_[target_idx].y;
+    const double dx = target_x - cur_x;
+    const double dy = target_y - cur_y;
+    const double dist = std::hypot(dx, dy);
+    if (dist < 1e-4) {
+      stopRobot();
+      return nav2_behaviors::Status::FAILED;
+    }
+    const double angle_map = std::atan2(dy, dx);
+    const double yaw = tf2::getYaw(current_pose.pose.orientation);
+    double rel = angle_map - yaw;
+    while (rel > M_PI) {rel -= 2.0 * M_PI;}
+    while (rel < -M_PI) {rel += 2.0 * M_PI;}
+    // Verify the next short segment does not enter lethal or unknown cells.
+    const double scan_step = std::max(
+      static_cast<double>(escape_costmap_.metadata.resolution), 0.03);
+    for (double s = scan_step; s <= 0.30 + 1e-9; s += scan_step) {
+      const int c = costmapCellCost(
+        escape_costmap_, cur_x + s * std::cos(angle_map), cur_y + s * std::sin(angle_map));
+      if (c >= 253) {
+        stopRobot();
+        RCLCPP_WARN(logger_, "Inflation escape blocked ahead (cost=%d)", c);
+        return nav2_behaviors::Status::FAILED;
+      }
+    }
+    const double remaining = std::hypot(
+      escape_path_.back().x - cur_x, escape_path_.back().y - cur_y);
+    const double brake_speed = std::sqrt(std::max(0.0, 2.0 * 1.5 * (remaining - 0.03)));
+    const double cmd_speed = std::min(escape_speed_, std::max(0.06, brake_speed));
+    auto cmd_vel = std::make_unique<geometry_msgs::msg::Twist>();
+    cmd_vel->linear.x = cmd_speed * std::cos(rel);
+    cmd_vel->linear.y = cmd_speed * std::sin(rel);
+    cmd_vel->angular.z = 0.0;
+    vel_pub_->publish(std::move(cmd_vel));
+    return nav2_behaviors::Status::RUNNING;
+  }
+
   if (distance >= std::fabs(command_x_)) {
     stopRobot();
     return nav2_behaviors::Status::SUCCEEDED;
@@ -155,6 +286,168 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
   vel_pub_->publish(std::move(cmd_vel));
 
   return nav2_behaviors::Status::RUNNING;
+}
+
+int BackUpFreeSpace::costmapCellCost(
+  const nav2_msgs::msg::Costmap & costmap, double x, double y) const
+{
+  const auto & meta = costmap.metadata;
+  if (meta.resolution <= 0.0f || meta.size_x == 0 || meta.size_y == 0 ||
+    costmap.data.size() < static_cast<size_t>(meta.size_x) * meta.size_y)
+  {
+    return 255;
+  }
+  const double origin_x = meta.origin.position.x;
+  const double origin_y = meta.origin.position.y;
+  const int ix = static_cast<int>(std::floor((x - origin_x) / meta.resolution));
+  const int iy = static_cast<int>(std::floor((y - origin_y) / meta.resolution));
+  if (ix < 0 || iy < 0 ||
+    ix >= static_cast<int>(meta.size_x) || iy >= static_cast<int>(meta.size_y))
+  {
+    return 255;
+  }
+  return static_cast<int>(costmap.data[ix + iy * static_cast<int>(meta.size_x)]);
+}
+
+bool BackUpFreeSpace::computeInflationEscapePath(
+  const nav2_msgs::msg::Costmap & costmap, const geometry_msgs::msg::PoseStamped & pose,
+  std::vector<geometry_msgs::msg::Point> & path)
+{
+  path.clear();
+  const auto & meta = costmap.metadata;
+  if (meta.resolution <= 0.0f || meta.size_x == 0 || meta.size_y == 0 ||
+    costmap.data.size() < static_cast<size_t>(meta.size_x) * meta.size_y)
+  {
+    return false;
+  }
+  const int sx = static_cast<int>(meta.size_x);
+  const int sy = static_cast<int>(meta.size_y);
+  const double res = meta.resolution;
+  const double ox = meta.origin.position.x;
+  const double oy = meta.origin.position.y;
+  const double px = pose.pose.position.x;
+  const double py = pose.pose.position.y;
+  const int start_x = static_cast<int>(std::floor((px - ox) / res));
+  const int start_y = static_cast<int>(std::floor((py - oy) / res));
+  if (start_x < 0 || start_y < 0 || start_x >= sx || start_y >= sy) {
+    return false;
+  }
+  const int start = start_x + start_y * sx;
+  if (static_cast<double>(costmap.data[start]) <= escape_free_threshold_) {
+    return false;
+  }
+  const int total = sx * sy;
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> best(total, inf);
+  std::vector<int> prev(total, -1);
+  using Node = std::pair<double, int>;
+  std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pq;
+  best[start] = 0.0;
+  pq.push({0.0, start});
+  static const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+  static const int dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+  int goal = -1;
+  int fallback_goal = -1;
+  const double max_cells = max_radius_ / res;
+  auto is_robust_free = [&](int idx) {
+      const int x = idx % sx;
+      const int y = idx / sx;
+      for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+          const int nx = x + i;
+          const int ny = y + j;
+          if (nx < 0 || ny < 0 || nx >= sx || ny >= sy) {
+            return false;
+          }
+          if (static_cast<double>(costmap.data[nx + ny * sx]) > escape_free_threshold_) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+  while (!pq.empty()) {
+    const auto [cur_cost, idx] = pq.top();
+    pq.pop();
+    if (cur_cost > best[idx] + 1e-9) {
+      continue;
+    }
+    const int cx = idx % sx;
+    const int cy = idx / sx;
+    if (static_cast<double>(costmap.data[idx]) <= escape_free_threshold_) {
+      if (fallback_goal < 0) {
+        fallback_goal = idx;
+      }
+      if (is_robust_free(idx)) {
+        goal = idx;
+        break;
+      }
+    }
+    for (int k = 0; k < 8; ++k) {
+      const int nx = cx + dx[k];
+      const int ny = cy + dy[k];
+      if (nx < 0 || ny < 0 || nx >= sx || ny >= sy) {
+        continue;
+      }
+      const double dist_cells = std::hypot(nx - start_x, ny - start_y);
+      if (dist_cells > max_cells + 1e-6) {
+        continue;
+      }
+      const int nidx = nx + ny * sx;
+      const int ncost = static_cast<int>(costmap.data[nidx]);
+      if (ncost >= 253) {  // lethal/inscribed obstacle or unknown
+        continue;
+      }
+      if (k >= 4) {
+        // Prevent corner cutting across blocked orthogonal cells.
+        const int c1 = static_cast<int>(costmap.data[nx + cy * sx]);
+        const int c2 = static_cast<int>(costmap.data[cx + ny * sx]);
+        if (c1 >= 253 || c2 >= 253) {
+          continue;
+        }
+      }
+      const double step = res * ((k >= 4) ? M_SQRT2 : 1.0);
+      const double penalty =
+        1.0 + escape_cost_weight_ *
+        std::max(0.0, static_cast<double>(ncost) - escape_free_threshold_) / 255.0;
+      const double cand = cur_cost + step * penalty;
+      if (cand < best[nidx]) {
+        best[nidx] = cand;
+        prev[nidx] = idx;
+        pq.push({cand, nidx});
+      }
+    }
+  }
+  if (goal < 0) {
+    goal = fallback_goal;
+  }
+  if (goal < 0) {
+    return false;
+  }
+  std::vector<int> cells;
+  for (int cur = goal; cur >= 0; cur = prev[cur]) {
+    cells.push_back(cur);
+    if (cur == start) {
+      break;
+    }
+  }
+  std::reverse(cells.begin(), cells.end());
+  for (int idx : cells) {
+    const int cx = idx % sx;
+    const int cy = idx / sx;
+    geometry_msgs::msg::Point p;
+    p.x = ox + (cx + 0.5) * res;
+    p.y = oy + (cy + 0.5) * res;
+    p.z = 0.0;
+    path.push_back(p);
+  }
+  if (!path.empty()) {
+    RCLCPP_WARN(
+      logger_, "Inflation escape path goal (%.2f, %.2f) cost=%d (start cost=%d)",
+      path.back().x, path.back().y, costmapCellCost(costmap, path.back().x, path.back().y),
+      static_cast<int>(costmap.data[start]));
+  }
+  return path.size() >= 2;
 }
 
 float BackUpFreeSpace::findBestDirection(

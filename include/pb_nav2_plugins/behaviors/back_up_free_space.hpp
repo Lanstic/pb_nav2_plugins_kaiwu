@@ -16,12 +16,16 @@
 #ifndef PB_NAV2_PLUGINS__BEHAVIORS__BACK_UP_FREE_SPACE_HPP_
 #define PB_NAV2_PLUGINS__BEHAVIORS__BACK_UP_FREE_SPACE_HPP_
 
+#include <limits>
 #include <memory>
+#include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nav2_behaviors/plugins/drive_on_heading.hpp"
 #include "nav2_msgs/action/back_up.hpp"
+#include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_msgs/srv/get_costmap.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
@@ -86,6 +90,11 @@ protected:
   void visualize(
     geometry_msgs::msg::Pose2D pose, float radius, float first_safe_angle, float last_unsafe_angle);
 
+  bool computeInflationEscapePath(
+    const nav2_msgs::msg::Costmap & costmap, const geometry_msgs::msg::PoseStamped & pose,
+    std::vector<geometry_msgs::msg::Point> & path);
+  int costmapCellCost(const nav2_msgs::msg::Costmap & costmap, double x, double y) const;
+
   rclcpp::Client<nav2_msgs::srv::GetCostmap>::SharedPtr costmap_client_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>>
     marker_pub_;
@@ -95,6 +104,17 @@ protected:
   std::string service_name_;
   double max_radius_;
   bool visualize_;
+  double escape_free_threshold_;
+  double escape_cost_weight_;
+  double escape_lookahead_;
+  double escape_goal_tolerance_;
+
+  // state for shortest-path escape from a costmap inflation zone
+  nav2_msgs::msg::Costmap escape_costmap_;
+  std::vector<geometry_msgs::msg::Point> escape_path_;
+  size_t escape_index_{0};
+  bool escape_mode_{false};
+  double escape_speed_{0.0};
 };
 
 }  // namespace pb_nav2_behaviors
