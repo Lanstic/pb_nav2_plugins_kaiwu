@@ -94,6 +94,9 @@ protected:
     const nav2_msgs::msg::Costmap & costmap, const geometry_msgs::msg::PoseStamped & pose,
     std::vector<geometry_msgs::msg::Point> & path);
   int costmapCellCost(const nav2_msgs::msg::Costmap & costmap, double x, double y) const;
+  bool fallbackDirectionClear(
+    const geometry_msgs::msg::PoseStamped & pose, double vx, double vy,
+    double remaining) const;
 
   rclcpp::Client<nav2_msgs::srv::GetCostmap>::SharedPtr costmap_client_;
   std::shared_ptr<rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>>

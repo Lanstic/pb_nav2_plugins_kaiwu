@@ -15,6 +15,8 @@
 
 #include "pb_nav2_plugins/behaviors/back_up_free_space.hpp"
 
+#include "nav2_costmap_2d/cost_values.hpp"
+
 namespace pb_nav2_behaviors
 {
 
@@ -83,6 +85,7 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
 
   // get costmap
   auto costmap = result.get()->map;
+  escape_costmap_ = costmap;
 
   if (!nav2_util::getCurrentPose(
         initial_pose_, *tf_, global_frame_, robot_base_frame_, transform_tolerance_)) {
@@ -129,9 +132,14 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   // Not trapped in inflation: find the best direction to back up.
   float best_angle = findBestDirection(costmap, pose, -M_PI, M_PI, max_radius_, M_PI / 32.0);
 
-  // Calculate move command
-  twist_x_ = std::cos(best_angle) * command->speed;
-  twist_y_ = std::sin(best_angle) * command->speed;
+  // best_angle is a map-frame direction toward free space. Convert it into
+  // the Nav2 base-frame command (gimbal_yaw_fake orientation = pose.theta).
+  // Always drive toward free space (positive speed magnitude), independent
+  // of whether the caller supplied a negative backup speed.
+  const double speed_mag = std::fabs(command->speed);
+  const double rel = best_angle - pose.theta;
+  twist_x_ = std::cos(rel) * speed_mag;
+  twist_y_ = std::sin(rel) * speed_mag;
 
   if (!nav2_util::getCurrentPose(
         initial_pose_, *tf_, global_frame_, robot_base_frame_, transform_tolerance_)) {
@@ -245,7 +253,7 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
     for (double s = scan_step; s <= 0.30 + 1e-9; s += scan_step) {
       const int c = costmapCellCost(
         escape_costmap_, cur_x + s * std::cos(angle_map), cur_y + s * std::sin(angle_map));
-      if (c >= 253) {
+      if (c >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
         stopRobot();
         RCLCPP_WARN(logger_, "Inflation escape blocked ahead (cost=%d)", c);
         return nav2_behaviors::Status::FAILED;
@@ -277,7 +285,9 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
   pose.y = current_pose.pose.position.y;
   pose.theta = tf2::getYaw(current_pose.pose.orientation);
 
-  if (!isCollisionFree(distance, cmd_vel.get(), pose)) {
+  if (!fallbackDirectionClear(current_pose, twist_x_, twist_y_,
+      std::fabs(command_x_) - distance))
+  {
     stopRobot();
     RCLCPP_WARN(logger_, "Collision Ahead - Exiting DriveOnHeading");
     return nav2_behaviors::Status::FAILED;
@@ -286,6 +296,34 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
   vel_pub_->publish(std::move(cmd_vel));
 
   return nav2_behaviors::Status::RUNNING;
+}
+
+bool BackUpFreeSpace::fallbackDirectionClear(
+  const geometry_msgs::msg::PoseStamped & pose, double vx, double vy,
+  double remaining) const
+{
+  const double speed = std::hypot(vx, vy);
+  if (speed < 1e-6 || escape_costmap_.metadata.resolution <= 0.0f) {
+    return false;
+  }
+  const double yaw = tf2::getYaw(pose.pose.orientation);
+  const double c = std::cos(yaw);
+  const double s = std::sin(yaw);
+  const double wx = c * vx - s * vy;
+  const double wy = s * vx + c * vy;
+  const double px = pose.pose.position.x;
+  const double py = pose.pose.position.y;
+  const double step = std::max(
+    static_cast<double>(escape_costmap_.metadata.resolution) * 0.5, 0.01);
+  const double horizon = std::min(
+    std::max(0.20, remaining), 1.5);
+  for (double d = step; d <= horizon + 1e-9; d += step) {
+    const int cost = costmapCellCost(escape_costmap_, px + wx * d, py + wy * d);
+    if (cost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 int BackUpFreeSpace::costmapCellCost(
@@ -395,14 +433,19 @@ bool BackUpFreeSpace::computeInflationEscapePath(
       }
       const int nidx = nx + ny * sx;
       const int ncost = static_cast<int>(costmap.data[nidx]);
-      if (ncost >= 253) {  // lethal/inscribed obstacle or unknown
+      // The robot may already be deep inside the inscribed inflation band
+      // around a wall. Allow traversing inflated cells (253) while escaping;
+      // only lethal obstacles (254) and unknown cells (255) are hard blocks.
+      if (ncost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
         continue;
       }
       if (k >= 4) {
-        // Prevent corner cutting across blocked orthogonal cells.
+        // Prevent corner cutting across hard-blocked orthogonal cells.
         const int c1 = static_cast<int>(costmap.data[nx + cy * sx]);
         const int c2 = static_cast<int>(costmap.data[cx + ny * sx]);
-        if (c1 >= 253 || c2 >= 253) {
+        if (c1 >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+          c2 >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE))
+        {
           continue;
         }
       }
@@ -485,7 +528,9 @@ float BackUpFreeSpace::findBestDirection(
         int j = static_cast<int>((y - origin_y) / resolution);
 
         if (i >= 0 && i < size_x && j >= 0 && j < size_y) {
-          if (costmap.data[i + j * size_x] >= 253) {
+          if (costmap.data[i + j * size_x] >=
+            static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE))
+          {
             is_safe = false;
             break;
           }
