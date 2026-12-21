@@ -108,8 +108,8 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   escape_index_ = 0;
 
   const double current_cost = static_cast<double>(costmapCellCost(costmap, pose.x, pose.y));
+  escape_max_cost_ = std::max(escape_free_threshold_, current_cost);
   if (current_cost > escape_free_threshold_) {
-    escape_costmap_ = costmap;
     if (computeInflationEscapePath(costmap, initial_pose_, escape_path_)) {
       escape_mode_ = true;
       double path_length = 0.0;
@@ -124,13 +124,25 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
         "(%zu points) before resuming goal", current_cost, path_length, escape_path_.size());
       return nav2_behaviors::Status::SUCCEEDED;
     }
+    stopRobot();
     RCLCPP_WARN(
-      logger_, "Robot in inflation zone (cost %.0f) but no free cell found within %.2f m",
-      current_cost, max_radius_);
+      logger_,
+      "Robot in inflation zone (cost %.0f) but no safe free path within %.2f m; "
+      "holding position", current_cost, max_radius_);
+    return nav2_behaviors::Status::SUCCEEDED;
   }
 
-  // Not trapped in inflation: find the best direction to back up.
-  float best_angle = findBestDirection(costmap, pose, -M_PI, M_PI, max_radius_, M_PI / 32.0);
+  // Not trapped in a cost zone: find a direction that stays completely in
+  // free space. If none exists, hold position instead of driving into an
+  // obstacle or an obstacle's inflation zone.
+  float best_angle = 0.0f;
+  if (!findBestDirection(costmap, pose, -M_PI, M_PI, max_radius_, M_PI / 32.0, best_angle)) {
+    stopRobot();
+    RCLCPP_WARN(
+      logger_,
+      "No safe escape direction within %.2f m; holding position", max_radius_);
+    return nav2_behaviors::Status::SUCCEEDED;
+  }
 
   // best_angle is a map-frame direction toward free space. Convert it into
   // the Nav2 base-frame command (gimbal_yaw_fake orientation = pose.theta).
@@ -253,9 +265,13 @@ nav2_behaviors::Status BackUpFreeSpace::onCycleUpdate()
     for (double s = scan_step; s <= 0.30 + 1e-9; s += scan_step) {
       const int c = costmapCellCost(
         escape_costmap_, cur_x + s * std::cos(angle_map), cur_y + s * std::sin(angle_map));
-      if (c >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
+      if (c >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+        static_cast<double>(c) > escape_max_cost_)
+      {
         stopRobot();
-        RCLCPP_WARN(logger_, "Inflation escape blocked ahead (cost=%d)", c);
+        RCLCPP_WARN(
+          logger_, "Inflation escape blocked ahead (cost=%d, allowed=%.0f)",
+          c, escape_max_cost_);
         return nav2_behaviors::Status::FAILED;
       }
     }
@@ -319,7 +335,9 @@ bool BackUpFreeSpace::fallbackDirectionClear(
     std::max(0.20, remaining), 1.5);
   for (double d = step; d <= horizon + 1e-9; d += step) {
     const int cost = costmapCellCost(escape_costmap_, px + wx * d, py + wy * d);
-    if (cost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
+    if (cost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+      static_cast<double>(cost) > escape_free_threshold_)
+    {
       return false;
     }
   }
@@ -371,9 +389,18 @@ bool BackUpFreeSpace::computeInflationEscapePath(
     return false;
   }
   const int start = start_x + start_y * sx;
-  if (static_cast<double>(costmap.data[start]) <= escape_free_threshold_) {
+  const int start_cost = static_cast<int>(costmap.data[start]);
+  if (static_cast<double>(start_cost) <= escape_free_threshold_) {
     return false;
   }
+  // Never route into a deeper cost band than the cell the robot already
+  // occupies. Hard blocks remain lethal(254) and unknown(255).
+  const int allowed_cost = std::max(
+    static_cast<int>(std::floor(escape_free_threshold_)), start_cost);
+  auto hard_blocked = [allowed_cost](int cost) {
+      return cost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+             cost > allowed_cost;
+    };
   const int total = sx * sy;
   const double inf = std::numeric_limits<double>::infinity();
   std::vector<double> best(total, inf);
@@ -433,19 +460,17 @@ bool BackUpFreeSpace::computeInflationEscapePath(
       }
       const int nidx = nx + ny * sx;
       const int ncost = static_cast<int>(costmap.data[nidx]);
-      // The robot may already be deep inside the inscribed inflation band
-      // around a wall. Allow traversing inflated cells (253) while escaping;
-      // only lethal obstacles (254) and unknown cells (255) are hard blocks.
-      if (ncost >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE)) {
+      // The robot may already be inside the inscribed inflation band (253).
+      // Allow moving through cells at the same or lower cost to get out, but
+      // never step into a deeper cost zone, lethal obstacle, or unknown cell.
+      if (hard_blocked(ncost)) {
         continue;
       }
       if (k >= 4) {
         // Prevent corner cutting across hard-blocked orthogonal cells.
         const int c1 = static_cast<int>(costmap.data[nx + cy * sx]);
         const int c2 = static_cast<int>(costmap.data[cx + ny * sx]);
-        if (c1 >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
-          c2 >= static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE))
-        {
+        if (hard_blocked(c1) || hard_blocked(c2)) {
           continue;
         }
       }
@@ -493,80 +518,93 @@ bool BackUpFreeSpace::computeInflationEscapePath(
   return path.size() >= 2;
 }
 
-float BackUpFreeSpace::findBestDirection(
+bool BackUpFreeSpace::findBestDirection(
   const nav2_msgs::msg::Costmap & costmap, geometry_msgs::msg::Pose2D pose, float start_angle,
-  float end_angle, float radius, float angle_increment)
+  float end_angle, float radius, float angle_increment, float & best_angle)
 {
-  float best_angle = start_angle;
-
-  float first_safe_angle = -1.0f;
-  float last_unsafe_angle = -1.0f;
-
-  float final_safe_angle = 0.0f;
-  float final_unsafe_angle = 0.0f;
-
-  float resolution = costmap.metadata.resolution;
-  float origin_x = costmap.metadata.origin.position.x;
-  float origin_y = costmap.metadata.origin.position.y;
-  int size_x = costmap.metadata.size_x;
-  int size_y = costmap.metadata.size_y;
-
-  float map_min_x = origin_x;
-  float map_max_x = origin_x + (size_x * resolution);
-  float map_min_y = origin_y;
-  float map_max_y = origin_y + (size_y * resolution);
-
-  for (float angle = start_angle; angle <= end_angle; angle += angle_increment) {
-    bool is_safe = true;
-
-    for (float r = 0; r <= radius; r += resolution) {
-      float x = pose.x + r * std::cos(angle);
-      float y = pose.y + r * std::sin(angle);
-
-      if (x >= map_min_x && x <= map_max_x && y >= map_min_y && y <= map_max_y) {
-        int i = static_cast<int>((x - origin_x) / resolution);
-        int j = static_cast<int>((y - origin_y) / resolution);
-
-        if (i >= 0 && i < size_x && j >= 0 && j < size_y) {
-          if (costmap.data[i + j * size_x] >=
-            static_cast<int>(nav2_costmap_2d::LETHAL_OBSTACLE))
-          {
-            is_safe = false;
-            break;
-          }
-        } else {
-          is_safe = false;
-          break;
+  const float resolution = costmap.metadata.resolution;
+  const float origin_x = costmap.metadata.origin.position.x;
+  const float origin_y = costmap.metadata.origin.position.y;
+  const int size_x = costmap.metadata.size_x;
+  const int size_y = costmap.metadata.size_y;
+  if (!(resolution > 0.0f) || size_x <= 0 || size_y <= 0 ||
+    !(angle_increment > 0.0f) || !(radius > 0.0f))
+  {
+    return false;
+  }
+  const int count = std::max(1, static_cast<int>(std::round(
+    (end_angle - start_angle) / angle_increment)));
+  std::vector<bool> safe(static_cast<size_t>(count), false);
+  bool any_safe = false;
+  bool any_unsafe = false;
+  auto ray_clear = [&](float angle) {
+      for (float r = 0.0f; r <= radius; r += resolution) {
+        const float x = pose.x + r * std::cos(angle);
+        const float y = pose.y + r * std::sin(angle);
+        const int i = static_cast<int>((x - origin_x) / resolution);
+        const int j = static_cast<int>((y - origin_y) / resolution);
+        if (i < 0 || j < 0 || i >= size_x || j >= size_y) {
+          return false;
         }
-      } else {
-        is_safe = false;
-        break;
+        if (static_cast<double>(costmap.data[i + j * size_x]) > escape_free_threshold_) {
+          return false;
+        }
       }
+      return true;
+    };
+  for (int i = 0; i < count; ++i) {
+    const float angle = start_angle + i * angle_increment;
+    const bool clear = ray_clear(angle);
+    safe[static_cast<size_t>(i)] = clear;
+    any_safe = any_safe || clear;
+    any_unsafe = any_unsafe || !clear;
+  }
+  if (!any_safe) {
+    return false;
+  }
+  if (!any_unsafe) {
+    // Every direction is free: keep the nominal direction.
+    best_angle = 0.0f;
+    return true;
+  }
+  // Find the longest contiguous (circular) sector of safe angles and pick
+  // its center. This keeps the chosen motion direction away from obstacles.
+  int best_start = -1;
+  int best_len = 0;
+  for (int i = 0; i < count; ++i) {
+    if (!safe[static_cast<size_t>(i)] ||
+      safe[static_cast<size_t>((i - 1 + count) % count)])
+    {
+      continue;
     }
-    if (is_safe && first_safe_angle == -1.0f) {
-      first_safe_angle = angle;
+    int len = 0;
+    while (len < count && safe[static_cast<size_t>((i + len) % count)]) {
+      ++len;
     }
-
-    if (!is_safe && first_safe_angle != -1.0f && last_unsafe_angle == -1.0f) {
-      last_unsafe_angle = angle;
-    }
-
-    if (
-      last_unsafe_angle - first_safe_angle > final_unsafe_angle - final_safe_angle &&
-      first_safe_angle != -1.0f && last_unsafe_angle != -1.0f) {
-      final_safe_angle = first_safe_angle;
-      final_unsafe_angle = last_unsafe_angle;
-      first_safe_angle = -1.0f;
-      last_unsafe_angle = -1.0f;
+    if (len > best_len) {
+      best_len = len;
+      best_start = i;
     }
   }
-  best_angle = (final_safe_angle + final_unsafe_angle) / 2.0f;
+  if (best_start < 0) {
+    return false;
+  }
+  double center = static_cast<double>(start_angle) +
+    (static_cast<double>(best_start) + (best_len - 1) * 0.5) *
+    static_cast<double>(angle_increment);
+  while (center > M_PI) {
+    center -= 2.0 * M_PI;
+  }
+  while (center < -M_PI) {
+    center += 2.0 * M_PI;
+  }
+  best_angle = static_cast<float>(center);
 
   if (visualize_) {
-    visualize(pose, radius, final_safe_angle, final_unsafe_angle);
+    const float first_safe = start_angle + best_start * angle_increment;
+    visualize(pose, radius, first_safe, first_safe + best_len * angle_increment);
   }
-
-  return best_angle;
+  return true;
 }
 
 std::vector<geometry_msgs::msg::Point> BackUpFreeSpace::gatherFreePoints(

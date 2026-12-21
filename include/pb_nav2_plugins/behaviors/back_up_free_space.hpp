@@ -83,9 +83,9 @@ protected:
   std::vector<geometry_msgs::msg::Point> gatherFreePoints(
     const nav2_msgs::msg::Costmap & costmap, geometry_msgs::msg::Pose2D pose, float radius);
 
-  float findBestDirection(
+  bool findBestDirection(
     const nav2_msgs::msg::Costmap & costmap, geometry_msgs::msg::Pose2D pose, float start_angle,
-    float end_angle, float radius, float angle_increment);
+    float end_angle, float radius, float angle_increment, float & best_angle);
 
   void visualize(
     geometry_msgs::msg::Pose2D pose, float radius, float first_safe_angle, float last_unsafe_angle);
@@ -118,6 +118,7 @@ protected:
   size_t escape_index_{0};
   bool escape_mode_{false};
   double escape_speed_{0.0};
+  double escape_max_cost_{10.0};
 };
 
 }  // namespace pb_nav2_behaviors
