@@ -16,6 +16,7 @@
 #ifndef PB_NAV2_PLUGINS__BEHAVIORS__BACK_UP_FREE_SPACE_HPP_
 #define PB_NAV2_PLUGINS__BEHAVIORS__BACK_UP_FREE_SPACE_HPP_
 
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <queue>
@@ -28,6 +29,7 @@
 #include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_msgs/srv/get_costmap.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 
 using BackUpAction = nav2_msgs::action::BackUp;
@@ -119,6 +121,8 @@ protected:
   bool escape_mode_{false};
   double escape_speed_{0.0};
   double escape_max_cost_{10.0};
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_distance_sub_;
+  std::atomic<double> recommended_recovery_distance_{0.0};
 };
 
 }  // namespace pb_nav2_behaviors

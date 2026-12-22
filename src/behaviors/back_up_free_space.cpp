@@ -1,3 +1,4 @@
+#include <cmath>
 // Copyright 2024 Polaris Xia
 // Copyright 2025 Lihan Chen
 //
@@ -28,6 +29,9 @@ void BackUpFreeSpace::onConfigure()
   }
 
   nav2_util::declare_parameter_if_not_declared(node, "global_frame", rclcpp::ParameterValue("map"));
+  nav2_util::declare_parameter_if_not_declared(
+    node, "recovery_distance_topic",
+    rclcpp::ParameterValue("/recommended_recovery_distance"));
   nav2_util::declare_parameter_if_not_declared(node, "max_radius", rclcpp::ParameterValue(1.0));
   nav2_util::declare_parameter_if_not_declared(
     node, "service_name", rclcpp::ParameterValue("local_costmap/get_costmap"));
@@ -42,6 +46,15 @@ void BackUpFreeSpace::onConfigure()
     node, "escape_goal_tolerance", rclcpp::ParameterValue(0.05));
 
   node->get_parameter("global_frame", global_frame_);
+  std::string recovery_distance_topic;
+  node->get_parameter("recovery_distance_topic", recovery_distance_topic);
+  recovery_distance_sub_ = node->create_subscription<std_msgs::msg::Float32>(
+    recovery_distance_topic, rclcpp::QoS(10),
+    [this](std_msgs::msg::Float32::ConstSharedPtr msg) {
+      if (msg && std::isfinite(msg->data)) {
+        recommended_recovery_distance_.store(std::max(0.0, static_cast<double>(msg->data)));
+      }
+    });
   node->get_parameter("max_radius", max_radius_);
   node->get_parameter("service_name", service_name_);
   node->get_parameter("visualize", visualize_);
@@ -61,6 +74,8 @@ void BackUpFreeSpace::onConfigure()
 
 void BackUpFreeSpace::onCleanup()
 {
+  recovery_distance_sub_.reset();
+  recommended_recovery_distance_.store(0.0);
   costmap_client_.reset();
   marker_pub_.reset();
 }
@@ -99,7 +114,18 @@ nav2_behaviors::Status BackUpFreeSpace::onRun(
   pose.y = initial_pose_.pose.position.y;
   pose.theta = tf2::getYaw(initial_pose_.pose.orientation);
 
-  command_x_ = command->target.x;
+  const double base_distance = std::fabs(static_cast<double>(command->target.x));
+  double effective_distance = base_distance;
+  const double recommended = recommended_recovery_distance_.load();
+  if (std::isfinite(recommended) && recommended > 0.0 &&
+    recommended < effective_distance)
+  {
+    effective_distance = recommended;
+    RCLCPP_WARN(
+      logger_, "Speed-adaptive recovery distance %.3f -> %.3f m",
+      base_distance, effective_distance);
+  }
+  command_x_ = std::copysign(effective_distance, static_cast<double>(command->target.x));
   command_time_allowance_ = command->time_allowance;
   end_time_ = clock_->now() + command_time_allowance_;
   escape_speed_ = std::fabs(command->speed);
